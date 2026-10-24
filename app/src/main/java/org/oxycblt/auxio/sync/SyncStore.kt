@@ -51,7 +51,7 @@ class SyncStore(context: Context) {
         get() = android.os.Build.MODEL?.takeIf { it.isNotBlank() } ?: "Auxio"
 
     /** The token issued to the given paired device, or null if never paired. */
-    fun getToken(pcDeviceId: String): String? = tokens().optString(pcDeviceId, null)
+    fun getToken(pcDeviceId: String): String? = tokens().opt(pcDeviceId) as? String
 
     /** Persist the [token] issued to the device with ID [pcDeviceId]. */
     fun putToken(pcDeviceId: String, token: String) {
@@ -97,7 +97,7 @@ class SyncStore(context: Context) {
     }
 
     /** The last known playlist name for the given [playlistId], or null. */
-    fun findPlaylistName(playlistId: String): String? = playlists().optString(playlistId, null)
+    fun findPlaylistName(playlistId: String): String? = playlists().opt(playlistId) as? String
 
     /** Remember [name] as the last synced playlist name for [playlistId]. */
     fun putPlaylistName(playlistId: String, name: String) {
