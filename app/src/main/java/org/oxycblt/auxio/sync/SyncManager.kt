@@ -13,40 +13,30 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * along with Auxio.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 package org.oxycblt.auxio.sync
 
-import android.content.ContentValues
 import android.content.Context
-import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import fi.iki.elonen.NanoHTTPD
-import java.io.File
-import java.io.InputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 import org.oxycblt.auxio.BuildConfig
 import org.oxycblt.auxio.R
@@ -54,18 +44,19 @@ import org.oxycblt.auxio.music.MusicRepository
 import org.oxycblt.auxio.music.resolve
 import org.oxycblt.musikr.Library
 import org.oxycblt.musikr.Music
+import org.oxycblt.musikr.Playlist
 import org.oxycblt.musikr.Song
 import timber.log.Timber as L
 
 /**
- * Coordinates the MusicBox (PC) playlist synchronization feature.
+ * Coordinates the playlist synchronization feature.
  *
- * Owns the embedded [SyncServer] and the mDNS registration. Sync protocol v2 is built around a
- * single shared HTML snapshot document ([PlaylistSnapshot]) that both devices maintain a copy
- * of: it contains every playlist and song entry, and the copy with the highest revision wins.
- * This device regenerates its copy whenever the user edits a playlist, accepts pushed copies
- * from the PC, and serves its copy for the PC to pull. Audio files for tracks missing on this
- * device are still pushed incrementally by the PC before the pushed snapshot is applied.
+ * Owns the embedded [SyncServer] and the mDNS registration. Sync is built around a single shared
+ * HTML snapshot document ([PlaylistSnapshot]) that both devices keep: a sync merges the two, so a
+ * playlist either side made is kept, a playlist either side deleted is gone from both, and within
+ * a playlist the songs either side added are added and the songs either side deleted are deleted.
+ * Songs themselves never travel; each device plays them from its own library, so a playlist can
+ * hold songs this device doesn't have, which are shown as entries of the shared document only.
  *
  * Pairing requests are surfaced through [pairRequests] for confirmation by an activity.
  */
@@ -73,27 +64,20 @@ import timber.log.Timber as L
 class SyncManager
 @Inject
 constructor(@ApplicationContext private val context: Context, private val repository: MusicRepository) :
-    SyncServer.Handler, MusicRepository.UpdateListener {
+    SyncServer.Handler {
     private val store: SyncStore by lazy { SyncStore(context) }
     private var server: SyncServer? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** Serializes snapshot regeneration and import so they never interleave. */
+    /** Serializes reading this device's playlists and merging, so they never interleave. */
     private val snapshotLock = Any()
-
-    /** True while a pushed snapshot is being imported; suppresses snapshot regeneration. */
-    @Volatile private var importing = false
-
-    /** In-memory cache of the current snapshot, avoiding repeated HTML parsing. */
-    @Volatile private var cachedSnapshot: PlaylistSnapshot? = null
 
     private val _pairRequests = MutableStateFlow<PairRequest?>(null)
 
     /** The pending [PairRequest], or null if there is nothing to confirm. */
     val pairRequests: StateFlow<PairRequest?> = _pairRequests.asStateFlow()
 
-    /** A pairing request from a PC that awaits user confirmation. */
+    /** A pairing request from a computer that awaits user confirmation. */
     class PairRequest
     internal constructor(
         val deviceId: String,
@@ -117,8 +101,6 @@ constructor(@ApplicationContext private val context: Context, private val reposi
         if (server != null) {
             return
         }
-        // Listen for playlist edits so the shared snapshot document stays current.
-        repository.addUpdateListener(this)
         val instance = SyncServer(this)
         try {
             instance.start(SOCKET_TIMEOUT_MS, true)
@@ -134,7 +116,7 @@ constructor(@ApplicationContext private val context: Context, private val reposi
     private fun registerNsd(port: Int) {
         val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
         if (nsd == null) {
-            L.w("NsdManager is unavailable, MusicBox discovery will not work")
+            L.w("NsdManager is unavailable, sync discovery will not work")
             return
         }
         val info =
@@ -174,13 +156,12 @@ constructor(@ApplicationContext private val context: Context, private val reposi
     }
 
     /**
-     * Re-announce the mDNS service so that PCs can (re-)discover this device, and return a
+     * Re-announce the mDNS service so that computers can (re-)discover this device, and return a
      * human-readable "ip:port" summary of the sync endpoint for manual fallback entry.
      */
     suspend fun rebroadcast(): String =
         withContext(Dispatchers.IO) {
-            val nsd =
-                context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+            val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
             val listener = registrationListener
             if (nsd != null && listener != null) {
                 try {
@@ -205,16 +186,6 @@ constructor(@ApplicationContext private val context: Context, private val reposi
             .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
             ?.hostAddress
             ?: "unknown"
-
-    // --- MusicRepository.UpdateListener ---
-
-    override fun onMusicChanges(changes: MusicRepository.Changes) {
-        if (!changes.userLibrary || importing) {
-            return
-        }
-        // Playlist edits (create/rename/delete/add/rewrite) invalidate the shared snapshot.
-        scope.launch { regenerateSnapshot() }
-    }
 
     // --- SyncServer.Handler ---
 
@@ -250,350 +221,304 @@ constructor(@ApplicationContext private val context: Context, private val reposi
         return JSONObject().put("token", token).put("deviceName", store.deviceName)
     }
 
-    override fun onSnapshotRevision(token: String): JSONObject {
-        val snapshot = currentSnapshot()
-        return JSONObject()
-            .put("revision", snapshot?.revision ?: 0)
-            .put("updatedBy", snapshot?.updatedBy ?: "unknown")
-            .put("playlistCount", snapshot?.playlists?.size ?: 0)
-            .put("trackCount", snapshot?.trackCount ?: 0)
-    }
-
     override fun onSnapshotPull(token: String): JSONObject {
-        val snapshot =
-            currentSnapshot()
-                ?: throw SyncServer.SyncException(
-                    NanoHTTPD.Response.Status.CONFLICT, "no_snapshot")
+        val document = synchronized(snapshotLock) { runBlocking { currentDoc() } }
         return JSONObject()
-            .put("revision", snapshot.revision)
-            .put("updatedBy", snapshot.updatedBy)
-            .put("html", snapshot.encode())
+            .put("revision", document.revision)
+            .put("updatedBy", document.updatedBy)
+            .put("html", document.encode())
     }
 
-    override fun onSnapshotPush(token: String, html: String, deferImport: Boolean): JSONObject {
+    override fun onSnapshotPush(token: String, html: String): JSONObject {
         val incoming =
             PlaylistSnapshot.decode(html)
                 ?: throw SyncServer.SyncException(
                     NanoHTTPD.Response.Status.BAD_REQUEST, "invalid_snapshot")
-        if (incoming.revision < store.snapshotRevision) {
-            // The local document is newer than what the PC is pushing; it should pull instead.
-            throw SyncServer.SyncException(
-                NanoHTTPD.Response.Status.CONFLICT, "stale_snapshot")
+        return synchronized(snapshotLock) {
+            runBlocking {
+                val base = storedBase()
+                val local = currentDoc(base)
+                val merged = mergeSnapshots(base, local, incoming, System.currentTimeMillis())
+                val stats = importDoc(merged)
+                // What the two sides now agree on, which the next merge tells deletions by.
+                store.writeSnapshot(merged.encode(), merged.revision, merged.updatedBy)
+                L.i(
+                    "Merged snapshot rev ${merged.revision}: " +
+                        "${merged.playlists.size} playlists, ${merged.trackCount} tracks")
+                stats
+                    .put("status", "applied")
+                    .put("snapshotRevision", merged.revision)
+            }
         }
-
-        synchronized(snapshotLock) {
-            store.writePendingSnapshot(html)
-
-            // If the library has not been loaded yet (e.g. the app was just started), kick off a
-            // load so that the diff and the later apply have something to match against. Never
-            // cancel an indexing run that is already in progress.
-            if (repository.library == null && repository.indexingState == null) {
-                repository.requestIndex(true)
-            }
-
-            // Incremental comparison happens here: anything the library does not currently
-            // index has to be pushed again by the PC. Without a loaded library the received
-            // file records are trusted instead of re-pushing everything.
-            val library = repository.library
-            val knownPaths = HashSet<String>()
-            if (library != null) {
-                for (song in library.songs) {
-                    knownPaths.add(song.path.components.unixString)
-                }
-            }
-            val missingFileIds = JSONArray()
-            for (playlist in incoming.playlists) {
-                for (track in playlist.tracks) {
-                    val fileId = track.fileId
-                    if (fileId.isEmpty() || fileId.startsWith(LOCAL_FILE_ID_PREFIX)) {
-                        continue
-                    }
-                    val record = store.findFileRecord(fileId)
-                    if (record == null || (library != null && record.relPath !in knownPaths)) {
-                        missingFileIds.put(fileId)
-                    }
-                }
-            }
-
-            val applied = !deferImport
-            if (applied) {
-                applyPendingSnapshot()
-            }
-            L.i(
-                "Accepted pushed snapshot rev ${incoming.revision} " +
-                    "(deferred=$deferImport, missing=${missingFileIds.length()})")
-            return JSONObject()
-                .put("missingFileIds", missingFileIds)
-                .put("applied", applied)
-        }
-    }
-
-    override fun onSnapshotApply(token: String): JSONObject = applyPendingSnapshot()
-
-    override fun onFile(
-        token: String,
-        fileId: String,
-        fileName: String?,
-        mimeType: String?,
-        contentLength: Long,
-        input: InputStream,
-    ): JSONObject {
-        if (fileId.startsWith("cover:")) {
-            // Covers are not persisted; the payload still has to be drained.
-            input.readBytes()
-            return JSONObject().put("received", true)
-        }
-        val name = sanitizeName(fileName ?: "track-$fileId")
-        val mime = normalizeAudioMime(mimeType, name)
-        val record = store.findFileRecord(fileId)
-        val (uri, relPath) = writeAudioFile(record, name, mime, contentLength, input)
-        store.putFileRecord(
-            SyncStore.FileRecord(
-                fileId = fileId,
-                uri = uri,
-                relPath = relPath,
-                name = name,
-                size = contentLength.coerceAtLeast(0)))
-        L.i("Received $fileId -> $relPath")
-        return JSONObject().put("received", true)
-    }
-
-    override fun onAbort(token: String, body: JSONObject): JSONObject {
-        store.clearPendingSnapshot()
-        L.i("Sync session aborted")
-        return JSONObject().put("aborted", true)
     }
 
     override fun isTokenValid(token: String): Boolean = store.allTokens().containsValue(token)
 
-    // --- Snapshot management ---
+    // --- Snapshots ---
 
-    /** The current snapshot, lazily loading (and caching) the stored HTML document. */
-    private fun currentSnapshot(): PlaylistSnapshot? {
-        cachedSnapshot?.let { return it }
-        val html = store.readSnapshot() ?: return null
-        return PlaylistSnapshot.decode(html)?.also { cachedSnapshot = it }
-    }
+    /** The snapshot the two sides last agreed on, or null if they never did. */
+    private fun storedBase(): PlaylistSnapshot? = store.readSnapshot()?.let { PlaylistSnapshot.decode(it) }
 
     /**
-     * Regenerate the shared snapshot document from the current library state, bumping the
-     * revision only when the playlist data actually changed. Runs on library changes that were
-     * caused by the user rather than by a sync import.
+     * This device's side of a snapshot as its playlists are now: the songs it has, and the songs
+     * of the computer's it doesn't have kept where the last agreement had them, since it has no
+     * saying on those.
      */
-    private suspend fun regenerateSnapshot() {
-        val library = repository.library ?: return
-        synchronized(snapshotLock) {
-            if (importing) {
-                return
-            }
-            val playlists = buildSnapshotPlaylists(library)
-            val current = currentSnapshot()
-            if (current != null && samePlaylistData(current.playlists, playlists)) {
-                return
-            }
-            val snapshot =
-                PlaylistSnapshot(System.currentTimeMillis(), store.deviceName, playlists)
-            store.writeSnapshot(snapshot.encode(), snapshot.revision, snapshot.updatedBy)
-            cachedSnapshot = snapshot
-            L.i(
-                "Regenerated snapshot rev ${snapshot.revision}: " +
-                    "${playlists.size} playlists, ${snapshot.trackCount} tracks")
+    private suspend fun currentDoc(base: PlaylistSnapshot? = storedBase()): PlaylistSnapshot {
+        val now = System.currentTimeMillis()
+        val device = store.deviceName
+        val library = awaitLibrary() ?: return base ?: PlaylistSnapshot(now, device, emptyList())
+
+        val byPath = HashMap<String, Song>(library.songs.size)
+        for (song in library.songs) {
+            byPath[pathOf(song)] = song
         }
+        val idByUid = HashMap<String, String>()
+        for ((id, uid) in store.allPlaylistBindings()) {
+            idByUid[uid] = id
+        }
+        val baseLists = base?.playlists?.associateBy { it.playlistId } ?: emptyMap()
+        val playlists = ArrayList<SnapshotPlaylist>(library.playlists.size + 1)
+        val deleted = LinkedHashMap<String, Long>()
+        base?.deleted?.forEach { deleted[it.playlistId] = it.deletedAt }
+
+        // What the computer's liked songs are is the computer's saying: here they're a playlist
+        // like any other, kept as it gave them.
+        baseLists[LIKED_ID]?.let { playlists.add(it) }
+
+        val here = HashSet<String>()
+        for (playlist in library.playlists) {
+            val uid = playlist.uid.toString()
+            here.add(uid)
+            if (idByUid[uid] == LIKED_ID) {
+                continue
+            }
+            val id = idByUid[uid] ?: store.playlistIdForUid(uid)
+            val was = baseLists[id]
+            val tracks = trackList(was, playlist, byPath)
+            val updatedAt = if (was != null && sameContent(was, playlist.name.raw, tracks)) {
+                was.updatedAt
+            } else {
+                now
+            }
+            playlists.add(SnapshotPlaylist(id, playlist.name.raw, updatedAt, tracks))
+        }
+        // Playlists bound here that the library no longer has were deleted on this device, which
+        // the other side has to be told so it doesn't hand them back.
+        for ((id, uid) in store.allPlaylistBindings()) {
+            if (id == LIKED_ID || uid in here) {
+                continue
+            }
+            deleted[id] = now
+        }
+        store.flushTracks()
+        return PlaylistSnapshot(
+            revision = now,
+            updatedBy = device,
+            playlists = playlists,
+            deleted = deleted.map { SnapshotDeletion(it.key, it.value) })
     }
 
     /**
-     * Import the previously stored pending snapshot into the local music library, creating,
-     * renaming, rewriting and deleting playlists so that they mirror the shared document.
+     * The songs of a playlist as it is here: the last agreement's, kept where they were while
+     * this device still has them, and then those this device added.
      */
-    private fun applyPendingSnapshot(): JSONObject =
-        // runBlocking keeps the server thread synchronous while the monitor is held for the
-        // whole import; suspend calls live inside the runBlocking lambda, not the critical
-        // section itself.
-        synchronized(snapshotLock) { runBlocking { applyPendingSnapshotInternal() } }
-
-    private suspend fun applyPendingSnapshotInternal(): JSONObject {
-        val empty =
-            JSONObject()
-                .put("added", 0)
-                .put("updated", 0)
-                .put("removed", 0)
-                .put("skipped", 0)
-        val pendingHtml = store.readPendingSnapshot() ?: return empty
-        val snapshot =
-            PlaylistSnapshot.decode(pendingHtml)
-                ?: run {
-                    store.clearPendingSnapshot()
-                    throw SyncServer.SyncException(
-                        NanoHTTPD.Response.Status.BAD_REQUEST, "invalid_snapshot")
-                }
-        // resolveSongs triggers indexing as needed; wait until the library is actually loaded
-        // before mutating playlists (the indexing may take a while on large libraries).
-        awaitLibrary()
-            ?: throw SyncServer.SyncException(
-                NanoHTTPD.Response.Status.CONFLICT, "library_not_ready")
-
-        importing = true
-        try {
-            var added = 0
-            var updated = 0
-            var removed = 0
-            var skipped = 0
-            val seenIds = HashSet<String>()
-            for (playlist in snapshot.playlists) {
-                seenIds.add(playlist.playlistId)
-                val fileIds = playlist.tracks.map { it.fileId }.filter { it.isNotEmpty() }
-                val songs = resolveSongs(fileIds)
-                skipped += fileIds.size - songs.size
-                val existing =
-                    findBoundPlaylist(playlist.playlistId)
-                        ?: repository.library?.findPlaylistByName(playlist.name)
-                if (existing != null) {
-                    if (existing.name.raw != playlist.name) {
-                        repository.renamePlaylist(existing, playlist.name)
-                    }
-                    repository.rewritePlaylist(existing, songs)
-                    store.bindPlaylist(playlist.playlistId, existing.uid.toString())
-                    updated++
-                } else {
-                    repository.createPlaylist(playlist.name, songs)
-                    val created = repository.library?.findPlaylistByName(playlist.name)
-                    if (created != null) {
-                        store.bindPlaylist(playlist.playlistId, created.uid.toString())
-                    }
-                    added++
-                }
+    private fun trackList(
+        base: SnapshotPlaylist?,
+        playlist: Playlist,
+        byPath: Map<String, Song>,
+    ): List<SnapshotTrack> {
+        val out = ArrayList<SnapshotTrack>(playlist.songs.size)
+        val here = HashSet<String>()
+        for (song in playlist.songs) {
+            here.add(pathOf(song))
+        }
+        val seen = HashSet<String>()
+        for (track in base?.tracks ?: emptyList()) {
+            if (!seen.add(track.fileId)) {
+                continue
             }
-            // Playlists previously shared but no longer present in the document were deleted
-            // on the other device; mirror the deletion locally.
-            for ((playlistId, uidString) in store.allPlaylistBindings()) {
-                if (playlistId in seenIds) {
+            val path = store.pathForTrackId(track.fileId)
+            val song = path?.let { byPath[it] }
+            if (song == null) {
+                if (track.fileId.startsWith(LOCAL_PREFIX)) {
+                    continue // a song of this device's that went, so the playlist loses it
+                }
+                // A song of the computer's that this device doesn't have.
+                out.add(track)
+                continue
+            }
+            val songPath = pathOf(song)
+            if (songPath !in here) {
+                continue // taken out of the playlist here
+            }
+            val id = trackIdOf(song, songPath)
+            seen.add(id)
+            out.add(trackOf(song, songPath, id))
+        }
+        for (song in playlist.songs) {
+            val path = pathOf(song)
+            val id = trackIdOf(song, path)
+            if (!seen.add(id)) {
+                continue
+            }
+            out.add(trackOf(song, path, id))
+        }
+        return out
+    }
+
+    /**
+     * Make the playlists those of the merged snapshot: renaming, rewriting, making and deleting
+     * them so that they mirror it. Songs this device doesn't have are left out of its playlists,
+     * but stay in the snapshot for the other side.
+     */
+    private suspend fun importDoc(document: PlaylistSnapshot): JSONObject {
+        var added = 0
+        var updated = 0
+        var removed = 0
+        var skipped = 0
+        val library =
+            awaitLibrary()
+                ?: throw SyncServer.SyncException(
+                    NanoHTTPD.Response.Status.CONFLICT, "library_not_ready")
+        val byPath = HashMap<String, Song>(library.songs.size)
+        val byTags = HashMap<String, MutableList<Song>>(library.songs.size)
+        for (song in library.songs) {
+            byPath[pathOf(song)] = song
+            byTags.getOrPut(tagsKeyOf(song)) { ArrayList(1) }.add(song)
+        }
+
+        val seen = HashSet<String>(document.playlists.size)
+        for (playlist in document.playlists) {
+            seen.add(playlist.playlistId)
+            val songs = ArrayList<Song>(playlist.tracks.size)
+            val taken = HashSet<String>()
+            for (track in playlist.tracks) {
+                val song = resolveTrack(track, byPath, byTags)
+                if (song == null) {
+                    skipped++
                     continue
                 }
-                val uid = Music.UID.fromString(uidString)
-                val playlist = uid?.let { repository.library?.findPlaylist(it) }
-                if (playlist != null) {
-                    repository.deletePlaylist(playlist)
-                    removed++
+                val path = pathOf(song)
+                // The song is this one from now on, whichever side's ID it came by.
+                store.bindTrackPath(path, track.fileId)
+                if (taken.add(song.uid.toString())) {
+                    songs.add(song)
                 }
-                store.unbindPlaylistId(playlistId)
             }
-            // The imported document is now the local source of truth.
-            store.writeSnapshot(pendingHtml, snapshot.revision, snapshot.updatedBy)
-            cachedSnapshot = snapshot
-            L.i(
-                "Applied snapshot rev ${snapshot.revision}: added=$added updated=$updated " +
-                    "removed=$removed skipped=$skipped")
-            return JSONObject()
-                .put("added", added)
-                .put("updated", updated)
-                .put("removed", removed)
-                .put("skipped", skipped)
-        } finally {
-            importing = false
+            val existing =
+                findBoundPlaylist(playlist.playlistId)
+                    ?: repository.library?.findPlaylistByName(playlist.name)
+            if (existing != null) {
+                var changed = false
+                if (existing.name.raw != playlist.name) {
+                    repository.renamePlaylist(existing, playlist.name)
+                    changed = true
+                }
+                val want = songs.map { it.uid.toString() }
+                if (existing.songs.map { it.uid.toString() } != want) {
+                    repository.rewritePlaylist(existing, songs)
+                    changed = true
+                }
+                store.bindPlaylist(playlist.playlistId, existing.uid.toString())
+                if (changed) {
+                    updated++
+                }
+            } else {
+                repository.createPlaylist(playlist.name, songs)
+                repository.library?.findPlaylistByName(playlist.name)?.let {
+                    store.bindPlaylist(playlist.playlistId, it.uid.toString())
+                }
+                added++
+            }
         }
+        // Playlists this device shared but the document no longer has were deleted on the other
+        // side: mirror the deletion here.
+        for ((id, uidString) in store.allPlaylistBindings()) {
+            if (id in seen) {
+                continue
+            }
+            val playlist = Music.UID.fromString(uidString)?.let { repository.library?.findPlaylist(it) }
+            if (playlist != null) {
+                repository.deletePlaylist(playlist)
+                removed++
+            }
+            store.unbindPlaylistId(id)
+        }
+        store.flushTracks()
+        return JSONObject()
+            .put("added", added)
+            .put("updated", updated)
+            .put("removed", removed)
+            .put("skipped", skipped)
     }
 
-    /** Find the local [org.oxycblt.musikr.Playlist] bound to the given cross-device ID. */
-    private fun findBoundPlaylist(playlistId: String): org.oxycblt.musikr.Playlist? {
+    /** Find the local [Playlist] bound to the given cross-device ID. */
+    private fun findBoundPlaylist(playlistId: String): Playlist? {
         val uidString = store.uidForPlaylistId(playlistId) ?: return null
         val uid = Music.UID.fromString(uidString) ?: return null
         return repository.library?.findPlaylist(uid)
     }
 
-    /**
-     * Build snapshot playlists from the library. Every playlist is assigned a stable
-     * cross-device ID (created on first use); songs received from the PC map back to their
-     * original file IDs, while local songs use `local:<uid>` identities.
-     */
-    private fun buildSnapshotPlaylists(library: Library): List<SnapshotPlaylist> {
-        val fileIdByPath = HashMap<String, String>()
-        for (record in store.allFileRecords()) {
-            fileIdByPath[record.relPath] = record.fileId
+    /** The song a track of the document is of here, by the path it was last found at or its tags. */
+    private fun resolveTrack(
+        track: SnapshotTrack,
+        byPath: Map<String, Song>,
+        byTags: Map<String, List<Song>>,
+    ): Song? {
+        store.pathForTrackId(track.fileId)?.let { byPath[it] }?.let {
+            return it
         }
-        return library.playlists.map { playlist ->
-            val playlistId = store.playlistIdForUid(playlist.uid.toString())
-            val tracks =
-                playlist.songs.map { song ->
-                    val path = song.path.components.unixString
-                    SnapshotTrack(
-                        fileId = fileIdByPath[path] ?: "$LOCAL_FILE_ID_PREFIX${song.uid}",
-                        title = song.name.raw,
-                        artist =
-                            song.artists.firstOrNull()?.name?.resolve(context)
-                                ?: context.getString(R.string.def_artist),
-                        album = song.album.name.resolve(context),
-                        durationSec = song.durationMs / 1000,
-                        fileSize = song.size,
-                        fileName = path.substringAfterLast('/'),
-                    )
-                }
-            SnapshotPlaylist(playlistId, playlist.name.raw, System.currentTimeMillis(), tracks)
-        }
-    }
-
-    /** Whether two snapshot playlist lists describe the same data (ignoring timestamps). */
-    private fun samePlaylistData(
-        a: List<SnapshotPlaylist>,
-        b: List<SnapshotPlaylist>,
-    ): Boolean {
-        if (a.size != b.size) {
-            return false
-        }
-        return a.zip(b).all { (left, right) ->
-            left.playlistId == right.playlistId &&
-                left.name == right.name &&
-                left.tracks.size == right.tracks.size &&
-                left.tracks.zip(right.tracks).all { (l, r) -> l.fileId == r.fileId }
-        }
-    }
-
-    // --- Internals ---
-
-    /**
-     * Resolve the given file IDs to [Song]s in order, triggering a re-index and waiting for it
-     * if some received files are not in the library yet.
-     *
-     * IDs without a received file record (or whose file no longer resolves) are skipped instead
-     * of failing the whole import; the import only fails when nothing at all could be resolved.
-     */
-    private suspend fun resolveSongs(trackIds: List<String>): List<Song> {
-        var matched = resolve(trackIds)
-        // Only wait for indexing on ids that actually have a received file record; the PC may
-        // reference songs that never were pushed, and waiting for those would stall the
-        // request for the entire poll budget.
-        fun stillWaiting() =
-            trackIds.mapIndexed { idx, id -> matched[idx] == null && store.findFileRecord(id) != null }
-        if (stillWaiting().any { it }) {
-            // Freshly received files are not indexed yet; force a full re-index and poll the
-            // library until the missing songs show up.
-            repository.requestIndex(false)
-            var polls = 0
-            while (stillWaiting().any { it } && polls < COMMIT_POLLS) {
-                delay(COMMIT_POLL_INTERVAL_MS)
-                matched = resolve(trackIds)
-                polls++
+        for (song in byTags[tagsKey(track.title, track.artist, track.album)] ?: emptyList()) {
+            if (near(track.durationSec, song.durationMs / 1000)) {
+                return song
             }
         }
-        val resolved = matched.filterNotNull()
-        if (resolved.size < trackIds.size) {
-            L.w("Import skipped ${trackIds.size - resolved.size} unresolved track ids")
-        }
-        return resolved
+        return null
     }
 
-    private fun resolve(trackIds: List<String>): List<Song?> {
-        val library = repository.library ?: return List(trackIds.size) { null }
-        val byPath = HashMap<String, Song>()
-        for (song in library.songs) {
-            byPath[song.path.components.unixString] = song
+    /** The song of this device at [path], as a track of the document. */
+    private fun trackOf(song: Song, path: String, id: String): SnapshotTrack =
+        SnapshotTrack(
+            fileId = id,
+            title = song.name.raw,
+            artist = artistOf(song),
+            album = song.album.name.resolve(context),
+            durationSec = song.durationMs / 1000,
+            fileSize = song.size,
+            fileName = path.substringAfterLast('/'))
+
+    /** The ID a song of this device is kept by in the document. */
+    private fun trackIdOf(song: Song, path: String): String {
+        store.trackIdForPath(path)?.let {
+            return it
         }
-        return trackIds.map { id -> store.findFileRecord(id)?.let { byPath[it.relPath] } }
+        val id = "$LOCAL_PREFIX${song.uid}"
+        store.bindTrackPath(path, id)
+        return id
     }
+
+    private fun pathOf(song: Song): String = song.path.components.unixString
+
+    private fun artistOf(song: Song): String =
+        song.artists.firstOrNull()?.name?.resolve(context) ?: context.getString(R.string.def_artist)
+
+    private fun tagsKeyOf(song: Song): String =
+        tagsKey(song.name.raw, artistOf(song), song.album.name.resolve(context))
+
+    /** Whether a playlist is as the last agreement had it, name and songs in order. */
+    private fun sameContent(
+        base: SnapshotPlaylist,
+        name: String,
+        tracks: List<SnapshotTrack>,
+    ): Boolean =
+        base.name == name &&
+            base.tracks.size == tracks.size &&
+            base.tracks.zip(tracks).all { (was, now) -> was.fileId == now.fileId }
 
     /**
      * Wait for the music library to become available. If no indexing has been kicked off yet
-     * (e.g. an empty snapshot was applied), start one. Returns null if the library did not
-     * load within the polling budget.
+     * (e.g. the app was just started), start one. Returns null if it did not load in time.
      */
     private suspend fun awaitLibrary(): Library? {
         if (repository.library == null) {
@@ -601,179 +526,40 @@ constructor(@ApplicationContext private val context: Context, private val reposi
                 repository.requestIndex(true)
             }
             var polls = 0
-            while (repository.library == null && polls < COMMIT_POLLS) {
-                delay(COMMIT_POLL_INTERVAL_MS)
+            while (repository.library == null && polls < LIBRARY_POLLS) {
+                delay(LIBRARY_POLL_INTERVAL_MS)
                 polls++
             }
         }
         return repository.library
     }
 
-    /**
-     * Write the streamed audio file to storage, overwriting a previous copy of the same file ID
-     * if one still exists. Returns the content URI and the volume-relative path of the file.
-     */
-    private fun writeAudioFile(
-        record: SyncStore.FileRecord?,
-        name: String,
-        mime: String,
-        contentLength: Long,
-        input: InputStream,
-    ): Pair<String, String> {
-        val resolver = context.contentResolver
-        val directory = SYNC_DIR_BASE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (record != null) {
-                // Fast path: overwrite the file previously received for this ID.
-                try {
-                    resolver.openOutputStream(Uri.parse(record.uri), "w")?.use { output ->
-                        copyExactly(input, output, contentLength)
-                    }
-                    return record.uri to record.relPath
-                } catch (e: Exception) {
-                    L.w(e, "Overwriting ${record.relPath} failed, inserting a new file")
-                }
-            }
-            val values =
-                ContentValues().apply {
-                    put(MediaStore.Audio.Media.DISPLAY_NAME, name)
-                    put(MediaStore.Audio.Media.MIME_TYPE, mime)
-                    put(MediaStore.Audio.Media.RELATIVE_PATH, directory)
-                    if (contentLength > 0) {
-                        put(MediaStore.Audio.Media.SIZE, contentLength)
-                    }
-                    put(MediaStore.Audio.Media.IS_PENDING, 1)
-                }
-            val collection =
-                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val uri =
-                resolver.insert(collection, values)
-                    ?: throw SyncServer.SyncException(
-                        NanoHTTPD.Response.Status.INTERNAL_ERROR, "insert_failed")
-            try {
-                resolver.openOutputStream(uri)?.use { output ->
-                    copyExactly(input, output, contentLength)
-                }
-            } catch (e: Exception) {
-                try {
-                    resolver.delete(uri, null, null)
-                } catch (ignored: Exception) {}
-                throw SyncServer.SyncException(
-                    NanoHTTPD.Response.Status.INTERNAL_ERROR, "write_failed")
-            }
-            values.clear()
-            values.put(MediaStore.Audio.Media.IS_PENDING, 0)
-            try {
-                resolver.update(uri, values, null, null)
-            } catch (e: Exception) {
-                L.w(e, "Failed to un-pend $uri")
-            }
-            // MediaStore may have deduplicated the display name, so resolve the actual path.
-            var relPath = "$directory/$name"
-            try {
-                resolver
-                    .query(
-                        uri,
-                        arrayOf(
-                            MediaStore.Audio.Media.RELATIVE_PATH,
-                            MediaStore.Audio.Media.DISPLAY_NAME),
-                        null,
-                        null,
-                        null)
-                    ?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            val relative = cursor.getString(0)?.trim('/', '\\')
-                            val displayName = cursor.getString(1)
-                            if (relative != null && displayName != null) {
-                                relPath = "$relative/$displayName"
-                            }
-                        }
-                    }
-            } catch (e: Exception) {
-                L.w(e, "Failed to resolve the path of $uri")
-            }
-            return uri.toString() to relPath
-        } else {
-            // Below Android Q, MediaStore writes require WRITE_EXTERNAL_STORAGE; fall back to
-            // the app-private music directory. Files stored here will not match indexed media
-            // paths, so commits are expected to fail on such devices.
-            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), directory)
-            if (!dir.exists()) {
-                dir.mkdirs()
-            }
-            val file = File(dir, name)
-            try {
-                file.outputStream().use { output -> copyExactly(input, output, contentLength) }
-            } catch (e: Exception) {
-                throw SyncServer.SyncException(
-                    NanoHTTPD.Response.Status.INTERNAL_ERROR, "write_failed")
-            }
-            return Uri.fromFile(file).toString() to "$directory/$name"
-        }
-    }
-
-    private fun copyExactly(input: InputStream, output: java.io.OutputStream, contentLength: Long) {
-        if (contentLength < 0) {
-            input.copyTo(output)
-            return
-        }
-        val buffer = ByteArray(BUFFER_SIZE)
-        var remaining = contentLength
-        while (remaining > 0) {
-            val read = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-            if (read < 0) {
-                throw SyncServer.SyncException(NanoHTTPD.Response.Status.BAD_REQUEST, "short_read")
-            }
-            output.write(buffer, 0, read)
-            remaining -= read
-        }
-    }
-
-    private fun sanitizeName(name: String): String =
-        name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().takeIf { it.isNotEmpty() } ?: "track"
-
-    /**
-     * Resolve the MIME type to use when inserting a received audio file into MediaStore.
-     * The audio collection rejects anything outside the audio family, but PCs commonly send
-     * generic MIME types (e.g. application/octet-stream) for raw streams, so the type is
-     * normalized (falling back to the file extension) before insertion.
-     */
-    private fun normalizeAudioMime(raw: String?, name: String): String {
-        val lower = raw?.lowercase()?.trim()
-        if (lower != null && lower.startsWith("audio/")) {
-            return lower
-        }
-        return when (name.substringAfterLast('.', "").lowercase()) {
-            "m4a", "mp4", "aac" -> "audio/mp4"
-            "flac" -> "audio/flac"
-            "ogg", "oga", "opus" -> "audio/ogg"
-            "wav" -> "audio/wav"
-            "wma" -> "audio/x-ms-wma"
-            "ape" -> "audio/x-ape"
-            "aif", "aiff" -> "audio/aiff"
-            else -> "audio/mpeg"
-        }
-    }
-
     private fun sanitizeTxt(value: String): String = value.filter { it.code in 32..126 }.take(64)
 
     private companion object {
-        /** The mDNS service type MusicBox browses for, as defined by the sync protocol. */
+        /** The mDNS service type the computer app browses for. */
         const val SERVICE_TYPE = "_musicbox-sync._tcp"
         /** The protocol version this implementation speaks. */
         const val PROTOCOL = PlaylistSnapshot.PROTOCOL
         /** Prefix used for file IDs of songs that originate on this device. */
-        const val LOCAL_FILE_ID_PREFIX = "local:"
-        /** The read timeout for sync connections, generous to accommodate large files. */
+        const val LOCAL_PREFIX = "local:"
+        /** The read timeout for sync connections. */
         const val SOCKET_TIMEOUT_MS = 30_000
         /**
-         * How long to wait for the indexer to make received files/library visible before giving
-         * up. Full re-indexing of large libraries can easily exceed a minute, so this is set
-         * generously (120 polls x 750ms = 90s).
+         * How long to wait for the library to load before giving up. Indexing with the cache is
+         * quick, but a first start on a large library can take a while.
          */
-        const val COMMIT_POLLS = 120
-        const val COMMIT_POLL_INTERVAL_MS = 750L
-        const val SYNC_DIR_BASE = "Music/MusicBox"
-        const val BUFFER_SIZE = 64 * 1024
+        const val LIBRARY_POLLS = 40
+        const val LIBRARY_POLL_INTERVAL_MS = 500L
     }
 }
+
+/** Whether two lengths are the same song's: within the two seconds the protocol allows. */
+private fun near(a: Long, b: Long): Boolean = a == 0L || b == 0L || abs(a - b) <= 2
+
+/** What tells songs of the same title, artist and album: lower case, single spaces. */
+private fun tagsKey(title: String, artist: String, album: String): String =
+    "${normalize(title)}\u0000${normalize(artist)}\u0000${normalize(album)}"
+
+private fun normalize(value: String): String =
+    value.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")

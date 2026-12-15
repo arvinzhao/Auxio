@@ -13,7 +13,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * along with Auxio.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 package org.oxycblt.auxio.sync
@@ -25,18 +25,25 @@ import java.util.UUID
 import org.json.JSONObject
 
 /**
- * Persistent storage backing the MusicBox playlist sync feature.
+ * Persistent storage backing the playlist sync feature.
  *
- * Stores this device's identity, paired device tokens, received file locations, the shared
- * playlist snapshot document and the mapping between cross-device playlist IDs and local
- * playlist UIDs. Small values are serialized into a single [SharedPreferences] using
- * [JSONObject]; the (potentially large) HTML snapshot documents live in the app's external
- * files directory.
+ * Stores this device's identity, the paired computers' tokens, the shared playlist snapshot
+ * document, the mapping between cross-device playlist IDs and local playlist UIDs, and the
+ * mapping between cross-device song IDs and the local songs' paths. Small values are serialized
+ * into a single [SharedPreferences] using [JSONObject]; the (potentially large) HTML snapshot
+ * document lives in the app's external files directory.
  */
 class SyncStore(context: Context) {
     private val context: Context = context.applicationContext
     private val prefs: SharedPreferences =
         context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+
+    // The song mappings, kept in memory while a sync runs.
+    private val trackLock = Any()
+    private val idsByPath = HashMap<String, String>()
+    private val pathsById = HashMap<String, String>()
+    private var loadedTracks = false
+    private var tracksDirty = false
 
     /** A unique ID for this device that survives restarts. */
     val deviceId: String
@@ -70,55 +77,76 @@ class SyncStore(context: Context) {
         return out
     }
 
-    /** The [FileRecord] stored for the given [fileId], or null if it was never received. */
-    fun findFileRecord(fileId: String): FileRecord? =
-        files().optJSONObject(fileId)?.let {
-            FileRecord(
-                fileId = fileId,
-                uri = it.optString(KEY_URI),
-                relPath = it.optString(KEY_REL_PATH),
-                name = it.optString(KEY_NAME),
-                size = it.optLong(KEY_SIZE),
-            )
-        }
+    // --- Song identity mapping ---
 
-    /** Persist a received [record]. */
-    fun putFileRecord(record: FileRecord) {
-        val obj = files()
-        obj.put(
-            record.fileId,
-            JSONObject()
-                .put(KEY_URI, record.uri)
-                .put(KEY_REL_PATH, record.relPath)
-                .put(KEY_NAME, record.name)
-                .put(KEY_SIZE, record.size),
-        )
-        prefs.edit().putString(KEY_FILES, obj.toString()).apply()
+    /**
+     * The cross-device ID of the song at [path], which a playlist document keeps it by, or null
+     * if this device never saw one for it.
+     */
+    fun trackIdForPath(path: String): String? = synchronized(trackLock) {
+        loadTracks()
+        idsByPath[path]
     }
 
-    /** The last known playlist name for the given [playlistId], or null. */
-    fun findPlaylistName(playlistId: String): String? = playlists().opt(playlistId) as? String
+    /** The path of the local song the cross-device song [fileId] is of, or null. */
+    fun pathForTrackId(fileId: String): String? = synchronized(trackLock) {
+        loadTracks()
+        pathsById[fileId]
+    }
 
-    /** Remember [name] as the last synced playlist name for [playlistId]. */
-    fun putPlaylistName(playlistId: String, name: String) {
-        val obj = playlists()
-        obj.put(playlistId, name)
-        prefs.edit().putString(KEY_PLAYLISTS, obj.toString()).apply()
+    /** Remember that the song at [path] is [fileId] in the shared document. */
+    fun bindTrackPath(path: String, fileId: String) {
+        if (path.isEmpty() || fileId.isEmpty()) return
+        synchronized(trackLock) {
+            loadTracks()
+            if (idsByPath[path] == fileId) return
+            idsByPath[path] = fileId
+            pathsById[fileId] = path
+            tracksDirty = true
+        }
+    }
+
+    /**
+     * Keep the song IDs bound since the last flush. The mappings are kept in memory while a sync
+     * runs, since a library's worth of them would be slow to write one by one.
+     */
+    fun flushTracks() {
+        synchronized(trackLock) {
+            if (!tracksDirty) return
+            tracksDirty = false
+            val ids = JSONObject()
+            for ((path, id) in idsByPath) {
+                ids.put(path, id)
+            }
+            prefs.edit().putString(KEY_TRACK_IDS, ids.toString()).apply()
+        }
+    }
+
+    private fun loadTracks() {
+        if (loadedTracks) return
+        loadedTracks = true
+        val obj = JSONObject(prefs.getString(KEY_TRACK_IDS, null) ?: "{}")
+        for (path in obj.keys()) {
+            val id = obj.optString(path).takeIf { it.isNotEmpty() } ?: continue
+            idsByPath[path] = id
+            pathsById[id] = path
+        }
     }
 
     // --- Playlist identity mapping ---
 
     /**
-     * The cross-device playlist ID bound to the given local playlist [uid] string, creating
-     * and persisting a fresh binding if none exists yet.
+     * The cross-device playlist ID bound to the given local playlist [uid] string, creating and
+     * persisting a fresh binding if none exists yet.
      */
     fun playlistIdForUid(uid: String): String {
         val obj = JSONObject(prefs.getString(KEY_PLAYLIST_IDS, null) ?: "{}")
-        return obj.optString(uid).takeIf { it.isNotEmpty() }
-            ?: UUID.randomUUID().toString().also {
-                obj.put(uid, it)
-                prefs.edit().putString(KEY_PLAYLIST_IDS, obj.toString()).apply()
-            }
+        obj.optString(uid).takeIf { it.isNotEmpty() }?.let {
+            return it
+        }
+        val id = UUID.randomUUID().toString()
+        bindPlaylist(id, uid)
+        return id
     }
 
     /** The local playlist UID string bound to the given [playlistId], or null. */
@@ -163,24 +191,6 @@ class SyncStore(context: Context) {
         return out
     }
 
-    /** All fileId → [FileRecord] mappings currently known. */
-    fun allFileRecords(): List<FileRecord> {
-        val obj = files()
-        val out = ArrayList<FileRecord>(obj.length())
-        for (key in obj.keys()) {
-            val record = obj.optJSONObject(key) ?: continue
-            out.add(
-                FileRecord(
-                    fileId = key,
-                    uri = record.optString(KEY_URI),
-                    relPath = record.optString(KEY_REL_PATH),
-                    name = record.optString(KEY_NAME),
-                    size = record.optLong(KEY_SIZE),
-                ))
-        }
-        return out
-    }
-
     // --- Shared playlist snapshot document ---
 
     /** The revision of the current snapshot document, or 0 if there is none. */
@@ -197,34 +207,20 @@ class SyncStore(context: Context) {
             prefs.edit().putString(KEY_SNAPSHOT_UPDATED_BY, value).apply()
         }
 
-    /** The current shared snapshot HTML document, or null if none was received/generated. */
+    /**
+     * The snapshot the two sides last agreed on, or null if they never did: what a merge tells a
+     * song that was deleted from one that was never there by.
+     */
     fun readSnapshot(): String? = readSnapshotFile(SNAPSHOT_FILE)
 
     /**
-     * Persist the given [html] as the current snapshot document, recording its [revision] and
-     * the producing device's [updatedBy] name.
+     * Persist the given [html] as the snapshot the two sides agree on, recording its [revision]
+     * and the producing device's [updatedBy] name.
      */
     fun writeSnapshot(html: String, revision: Long, updatedBy: String) {
         writeSnapshotFile(SNAPSHOT_FILE, html)
         snapshotRevision = revision
         snapshotUpdatedBy = updatedBy
-        clearPendingSnapshot()
-    }
-
-    /**
-     * Store an incoming snapshot that still awaits audio file transfer before it can be
-     * imported ("pending"); it replaces the current snapshot only after being applied.
-     */
-    fun writePendingSnapshot(html: String) {
-        writeSnapshotFile(SNAPSHOT_PENDING_FILE, html)
-    }
-
-    /** The pending snapshot HTML, or null if there is nothing awaiting import. */
-    fun readPendingSnapshot(): String? = readSnapshotFile(SNAPSHOT_PENDING_FILE)
-
-    /** Discard any pending (not yet applied) snapshot. */
-    fun clearPendingSnapshot() {
-        snapshotFile(SNAPSHOT_PENDING_FILE).delete()
     }
 
     private fun snapshotFile(name: String): File =
@@ -248,35 +244,14 @@ class SyncStore(context: Context) {
 
     private fun tokens() = JSONObject(prefs.getString(KEY_TOKENS, null) ?: "{}")
 
-    private fun files() = JSONObject(prefs.getString(KEY_FILES, null) ?: "{}")
-
-    private fun playlists() = JSONObject(prefs.getString(KEY_PLAYLISTS, null) ?: "{}")
-
-    /** A file received from MusicBox and its location on this device. */
-    data class FileRecord(
-        val fileId: String,
-        /** The content URI of the file in MediaStore (or a file:// URI below Android Q). */
-        val uri: String,
-        /** The path of the file relative to the storage volume root, ex. Music/MusicBox/x.mp3. */
-        val relPath: String,
-        val name: String,
-        val size: Long,
-    )
-
     private companion object {
         const val KEY_DEVICE_ID = "deviceId"
         const val KEY_TOKENS = "tokens"
-        const val KEY_FILES = "files"
-        const val KEY_PLAYLISTS = "playlists"
+        const val KEY_TRACK_IDS = "trackIdsByPath"
         const val KEY_PLAYLIST_IDS = "playlistIdsByUid"
         const val KEY_PLAYLIST_BINDINGS = "uidsByPlaylistId"
         const val KEY_SNAPSHOT_REVISION = "snapshotRevision"
         const val KEY_SNAPSHOT_UPDATED_BY = "snapshotUpdatedBy"
-        const val KEY_URI = "uri"
-        const val KEY_REL_PATH = "relPath"
-        const val KEY_NAME = "name"
-        const val KEY_SIZE = "size"
         const val SNAPSHOT_FILE = "musicbox-playlists.html"
-        const val SNAPSHOT_PENDING_FILE = "musicbox-playlists.pending.html"
     }
 }

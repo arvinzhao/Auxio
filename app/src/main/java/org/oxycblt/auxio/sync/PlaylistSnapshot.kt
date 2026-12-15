@@ -13,7 +13,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * along with Auxio.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 package org.oxycblt.auxio.sync
@@ -21,21 +21,26 @@ package org.oxycblt.auxio.sync
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** The playlist the computer's liked songs are kept as: it's the computer's saying what it holds. */
+const val LIKED_ID = "liked"
+
 /**
- * The shared playlist document synchronized between MusicBox (PC) and this device.
+ * The shared playlist document synchronized between the computer app and this device.
  *
- * The document is a single HTML file that acts as the source of truth for all playlist and
- * song information: playlists are rendered as human-readable tables, while the authoritative
- * machine-readable data is embedded in a `application/json` script block. Whichever side last
- * modified the document owns the highest [revision], and the other side imports it wholesale
- * (last-writer-wins at the document level).
+ * The document is a single HTML file: playlists are rendered as human-readable tables, while the
+ * authoritative machine-readable data is embedded in a `application/json` script block. Both
+ * sides keep a copy and a sync merges them ([mergeSnapshots]), so a playlist either side made is
+ * kept and a song either side took out stays out. Songs themselves never travel: only the
+ * playlists, which hold songs each side plays from its own library.
  */
 data class PlaylistSnapshot(
-    /** Last-modified wall clock in epoch milliseconds; the merge key between devices. */
+    /** When this copy was last written, for the other side to read. */
     val revision: Long,
     /** Human-readable name of the device that produced this snapshot. */
     val updatedBy: String,
     val playlists: List<SnapshotPlaylist>,
+    /** Playlists that were deleted, which keep one side still having one from bringing it back. */
+    val deleted: List<SnapshotDeletion> = emptyList(),
 ) {
     val trackCount: Int
         get() = playlists.sumOf { it.tracks.size }
@@ -52,6 +57,13 @@ data class PlaylistSnapshot(
                         put(playlist.toJson())
                     }
                 })
+            .put(
+                "deleted",
+                JSONArray().apply {
+                    for (deletion in deleted) {
+                        put(deletion.toJson())
+                    }
+                })
 
     /** Render the snapshot as a self-contained, human-readable HTML document. */
     fun encode(): String {
@@ -59,7 +71,7 @@ data class PlaylistSnapshot(
         sb.append("<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n")
         sb.append("<meta charset=\"utf-8\">\n")
         sb.append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
-        sb.append("<title>MusicBox 共享歌单</title>\n")
+        sb.append("<title>共享歌单</title>\n")
         sb.append("<style>\n")
         sb.append("body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;color:#1f2937}\n")
         sb.append("h1{font-size:1.5rem}h2{font-size:1.15rem;margin-top:32px}\n")
@@ -68,7 +80,7 @@ data class PlaylistSnapshot(
         sb.append("th,td{border-bottom:1px solid #e5e7eb;padding:6px 8px;text-align:left}\n")
         sb.append("th{color:#6b7280;font-weight:500}\n")
         sb.append("</style>\n</head>\n<body>\n")
-        sb.append("<h1>MusicBox 共享歌单</h1>\n")
+        sb.append("<h1>共享歌单</h1>\n")
         sb.append("<p class=\"meta\">更新时间：")
             .append(Format.timestamp(revision))
             .append(" · 更新来源：")
@@ -108,7 +120,7 @@ data class PlaylistSnapshot(
     }
 
     companion object {
-        const val PROTOCOL = 2
+        const val PROTOCOL = 3
         const val DATA_ELEMENT_ID = "musicbox-sync-data"
         private const val MAX_HTML_BYTES = 64 * 1024 * 1024
 
@@ -148,7 +160,14 @@ data class PlaylistSnapshot(
                 val playlist = SnapshotPlaylist.fromJson(playlistObj) ?: continue
                 playlists.add(playlist)
             }
-            return PlaylistSnapshot(revision, updatedBy, playlists)
+            val deleted = ArrayList<SnapshotDeletion>()
+            val goneArr = obj.optJSONArray("deleted") ?: JSONArray()
+            for (i in 0 until goneArr.length()) {
+                val goneObj = goneArr.optJSONObject(i) ?: continue
+                val deletion = SnapshotDeletion.fromJson(goneObj) ?: continue
+                deleted.add(deletion)
+            }
+            return PlaylistSnapshot(revision, updatedBy, playlists, deleted)
         }
     }
 }
@@ -193,8 +212,8 @@ data class SnapshotPlaylist(
 /** One song entry within a [SnapshotPlaylist]. */
 data class SnapshotTrack(
     /**
-     * Cross-device identity of the audio file. For songs pushed from the PC this is the PC's
-     * stable file hash; for songs originating on this device it is `local:<song uid>`.
+     * Cross-device identity of the audio file. For songs pushed by the computer this is the
+     * computer's own track ID; for songs originating on this device it is `local:<song uid>`.
      */
     val fileId: String,
     val title: String,
@@ -202,7 +221,6 @@ data class SnapshotTrack(
     val album: String,
     /** Duration in seconds. */
     val durationSec: Long,
-    /** File size in bytes. */
     val fileSize: Long,
     val fileName: String,
 ) {
@@ -212,7 +230,7 @@ data class SnapshotTrack(
             .put("title", title)
             .put("artist", artist)
             .put("album", album)
-            .put("duration", durationSec)
+            .put("durationSec", durationSec)
             .put("fileSize", fileSize)
             .put("fileName", fileName)
 
@@ -223,11 +241,136 @@ data class SnapshotTrack(
                 title = obj.optString("title"),
                 artist = obj.optString("artist"),
                 album = obj.optString("album"),
-                durationSec = obj.optLong("duration", 0),
+                durationSec = obj.optLong("durationSec", 0),
                 fileSize = obj.optLong("fileSize", 0),
                 fileName = obj.optString("fileName"),
             )
     }
+}
+
+/** A playlist that was deleted, and when. */
+data class SnapshotDeletion(
+    val playlistId: String,
+    val deletedAt: Long,
+) {
+    fun toJson(): JSONObject =
+        JSONObject().put("playlistId", playlistId).put("deletedAt", deletedAt)
+
+    companion object {
+        fun fromJson(obj: JSONObject): SnapshotDeletion? {
+            val playlistId = obj.optString("playlistId").takeIf { it.isNotEmpty() } ?: return null
+            return SnapshotDeletion(playlistId, obj.optLong("deletedAt", 0))
+        }
+    }
+}
+
+/**
+ * Merge the two sides' playlists into what both should hold: the playlists both have, with the
+ * songs either added, and without the songs either deleted. A playlist either side deleted is
+ * gone from both, and [base] — what the two last agreed on — keeps it gone. It is also what tells
+ * a song that was deleted from one that was never there.
+ */
+fun mergeSnapshots(
+    base: PlaylistSnapshot?,
+    local: PlaylistSnapshot,
+    remote: PlaylistSnapshot?,
+    now: Long,
+): PlaylistSnapshot {
+    val gone = LinkedHashMap<String, Long>()
+    for (snapshot in listOfNotNull(base, local, remote)) {
+        for (deletion in snapshot.deleted) {
+            if (deletion.playlistId == LIKED_ID) continue
+            val at = gone[deletion.playlistId]
+            if (at == null || deletion.deletedAt > at) {
+                gone[deletion.playlistId] = deletion.deletedAt
+            }
+        }
+    }
+    val baseLists = base?.playlists?.associateBy { it.playlistId } ?: emptyMap()
+    val localLists = local.playlists.associateBy { it.playlistId }
+    val remoteLists = remote?.playlists?.associateBy { it.playlistId } ?: emptyMap()
+
+    val playlists = ArrayList<SnapshotPlaylist>()
+    for (id in local.playlists.map { it.playlistId } + remoteLists.keys) {
+        val l = localLists[id]
+        val r = remoteLists[id]
+        val b = baseLists[id]
+        if (gone.containsKey(id) && id != LIKED_ID) continue
+        when {
+            l != null && r != null -> playlists.add(mergePlaylist(b, l, r))
+            l != null && b == null -> playlists.add(l) // made on this device since
+            r != null && b == null -> playlists.add(r) // made on the other side since
+            // The liked songs are the computer's own: a copy is kept either way.
+            id == LIKED_ID -> {
+                val kept = l ?: r
+                if (kept != null) playlists.add(kept)
+            }
+            else -> gone[id] = now // one side had it and the other doesn't
+        }
+    }
+    val revision =
+        maxOf(now, maxOf(base?.revision ?: 0, maxOf(local.revision, remote?.revision ?: 0)) + 1)
+    return PlaylistSnapshot(
+        revision = revision,
+        updatedBy = local.updatedBy,
+        playlists = playlists,
+        deleted =
+            gone.entries.map { SnapshotDeletion(it.key, it.value) }.sortedBy { it.playlistId })
+}
+
+/** Merge a playlist both sides have: its name from the side that changed it, its songs from both. */
+private fun mergePlaylist(
+    base: SnapshotPlaylist?,
+    local: SnapshotPlaylist,
+    remote: SnapshotPlaylist,
+): SnapshotPlaylist {
+    var name = local.name
+    val localRenamed = base == null || local.name != base.name
+    val remoteRenamed = base == null || remote.name != base.name
+    when {
+        localRenamed && !remoteRenamed -> name = local.name
+        remoteRenamed && !localRenamed -> name = remote.name
+        localRenamed && remoteRenamed && remote.updatedAt > local.updatedAt -> name = remote.name
+    }
+    return SnapshotPlaylist(
+        playlistId = local.playlistId,
+        name = name,
+        updatedAt = maxOf(local.updatedAt, remote.updatedAt),
+        tracks = mergeTracks(base?.tracks ?: emptyList(), local.tracks, remote.tracks))
+}
+
+/**
+ * Merge the songs of a playlist both sides have: those of the last agreement that neither
+ * deleted, in their order, and then those either side added.
+ */
+private fun mergeTracks(
+    base: List<SnapshotTrack>,
+    local: List<SnapshotTrack>,
+    remote: List<SnapshotTrack>,
+): List<SnapshotTrack> {
+    val baseById = base.associateBy { it.fileId }
+    val localById = local.associateBy { it.fileId }
+    val remoteById = remote.associateBy { it.fileId }
+    // A song is gone once either side deleted it: one the last agreement had, which one of them
+    // no longer does.
+    val gone = HashSet<String>()
+    for (track in base) {
+        if (!localById.containsKey(track.fileId) || !remoteById.containsKey(track.fileId)) {
+            gone.add(track.fileId)
+        }
+    }
+    val out = ArrayList<SnapshotTrack>(base.size + local.size + remote.size)
+    val added = HashSet<String>()
+    fun add(track: SnapshotTrack, inBase: Boolean) {
+        if (track.fileId.isEmpty() || !added.add(track.fileId)) return
+        if (inBase && gone.contains(track.fileId)) return
+        // The fresher of the two says what the song is called.
+        out.add(localById[track.fileId] ?: remoteById[track.fileId] ?: track)
+    }
+    for (track in base) add(track, true)
+    for (track in local) add(track, baseById.containsKey(track.fileId))
+    for (track in remote) add(track, baseById.containsKey(track.fileId))
+    return out
 }
 
 /** HTML escaping/formatting helpers used when rendering the snapshot document. */
